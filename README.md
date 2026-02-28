@@ -40,9 +40,13 @@ ESP32 GPIO 2 ──[220Ω]──[Blue LED]──[GND]
    https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
    ```
 3. Install "ArduinoJson" library
-4. Edit & upload [`esp32_firmware/esp32_gravity_meter.ino`](esp32_firmware/esp32_gravity_meter.ino)
-5. Update WiFi SSID/password in code
-6. Note the ESP32 IP address
+4. **(Optional)** Install the [PubSubClient](https://github.com/knolleary/pubsubclient) MQTT library if you plan to use MQTT.
+5. Edit & upload [`esp32_firmware/esp32_gravity_meter.ino`](esp32_firmware/esp32_gravity_meter.ino)
+   - set your WiFi credentials
+   - if using MQTT, fill in `mqttServer`/`mqttPort` (and credentials if required)
+   - verify `topicBase` matches the dashboard configuration (default `gravity-meter`)
+   - you can leave `mqttServer` blank to disable MQTT and fall back to HTTP
+6. Note the ESP32 IP address (only needed for HTTP mode)
 
 ### 2. Web Dashboard  
 ```bash
@@ -65,6 +69,34 @@ curl -X POST http://localhost:3000/api/esp32/pump \
   -H "Content-Type: application/json" \
   -d '{"action":"on","duration":5000}'
 ```
+
+## MQTT Support
+
+Both the dashboard and the ESP32 firmware can optionally communicate via MQTT. This allows real‑time sensor updates and pump commands through a broker instead
+of using the HTTP endpoints. To enable MQTT:
+
+1. **Broker configuration** – set the broker URI in your environment:
+   ```bash
+   # Add to `.env.local` (frontend/browser use requires `NEXT_PUBLIC_` prefix)
+   NEXT_PUBLIC_MQTT_BROKER=ws://broker.hivemq.com:8000/mqtt
+   NEXT_PUBLIC_MQTT_TOPIC_BASE=gravity-meter
+   MQTT_BROKER=mqtt://broker.hivemq.com:1883        # used by server-side APIs
+   MQTT_TOPIC_BASE=gravity-meter
+   ```
+   You can substitute any public or private broker; the example above uses HiveMQ's public websocket listener.
+
+2. **Frontend** – the React component (`src/components/GravityMeter.tsx`) will automatically connect to `NEXT_PUBLIC_MQTT_BROKER`, subscribe to `<TOPIC_BASE>/moisture`, and publish pump commands to `<TOPIC_BASE>/pump`. It falls back to the existing HTTP API when MQTT isn't configured.
+
+3. **Firmware** – update `esp32_firmware/esp32_gravity_meter.ino`:
+   - Install the [PubSubClient](https://arduinojson.org/) (or similar) MQTT library via the Arduino Library Manager.
+   - Configure `mqttServer`, `mqttPort`, and optional credentials at the top of the sketch.
+   - The sketch publishes moisture readings to `<TOPIC_BASE>/moisture` every few seconds and subscribes to `<TOPIC_BASE>/pump` for on/off commands.
+   - The README below includes an annotated firmware example.
+
+4. **Server-side API (optional)** – a new `/api/mqtt/publish` route can be used by other services to send messages through the broker using the `MQTT_BROKER` environment variable.
+
+> **Note:** MQTT support is entirely optional; the HTTP endpoints will continue to work as before and the dashboard will gracefully handle either method.
+
 
 ## Troubleshooting
 

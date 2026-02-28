@@ -1,6 +1,9 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef } from 'react';
+// mqtt types may require installing `@types/mqtt`; ignore errors until deps are installed
+// @ts-ignore
+import mqtt, { MqttClient } from 'mqtt';
 
 interface MeterReading {
   moisture: number;
@@ -12,11 +15,21 @@ export default function GravityMeter() {
   const [pumpActive, setPumpActive] = useState(false);
   const [loading, setLoading] = useState(false);
   const [espConnected, setEspConnected] = useState(false);
+  const [waterPercentage, setWaterPercentage] = useState(50); // 0-100% for watering amount
+  const [checkStatus, setCheckStatus] = useState<'idle' | 'checking' | 'connected' | 'failed'>('idle');
+  const mqttClientRef = useRef<MqttClient | null>(null);
+  const mqttBroker = 'wss://b99d-202-28-45-130.ngrok-free.app';
+  const topicBase = process.env.NEXT_PUBLIC_MQTT_TOPIC_BASE || 'gravity-meter';
 
-  // Simulate moisture decrease (or fetch real sensor data)
+  // Simulate moisture decrease (or fetch real sensor data); when MQTT is active we
+  // ignore the simulation and let incoming messages drive the state.
   useEffect(() => {
     const interval = setInterval(() => {
       setMoisture((prev) => {
+        if (mqttClientRef.current && mqttClientRef.current.connected) {
+          // mqtt will provide real updates
+          return prev;
+        }
         if (pumpActive) {
           // When pump is on, moisture increases rapidly
           return Math.min(prev + 1, 100);
@@ -30,34 +43,107 @@ export default function GravityMeter() {
     return () => clearInterval(interval);
   }, [pumpActive]);
 
-  // Check ESP32 connection on mount
+  // Check ESP32 / broker connection on mount and set up MQTT client
   useEffect(() => {
+    if (mqttBroker) {
+      const client = mqtt.connect(mqttBroker);
+
+      client.on('connect', () => {
+        console.log('MQTT connected');
+        setEspConnected(true);
+        client.subscribe(`${topicBase}/moisture`);
+        client.subscribe(`${topicBase}/pump/response`);
+      });
+
+      client.on('message', (topic: string, message: Buffer) => {
+        try {
+          const msg = message.toString();
+          if (topic === `${topicBase}/moisture`) {
+            const data = JSON.parse(msg);
+            if (typeof data.moisture === 'number') {
+              setMoisture(data.moisture);
+            }
+          } else if (topic === `${topicBase}/pump/response`) {
+            console.log('pump response', msg);
+          }
+        } catch (e) {
+          console.error('Error parsing MQTT message', e);
+        }
+      });
+
+      client.on('error', (err: Error) => {
+        console.error('MQTT error', err);
+        setEspConnected(false);
+      });
+
+      mqttClientRef.current = client;
+    }
+
+    // still check HTTP fallback
     checkEspConnection();
   }, []);
 
+  // Auto-clear check status after 3 seconds
+  useEffect(() => {
+    if (checkStatus !== 'idle') {
+      const timeout = setTimeout(() => setCheckStatus('idle'), 3000);
+      return () => clearTimeout(timeout);
+    }
+  }, [checkStatus]);
+
   const checkEspConnection = async () => {
+    setCheckStatus('checking');
+    
+    // if using MQTT we treat broker connection as "ESP32 connected" indication
+    const mqttClient = mqttClientRef.current;
+    if (mqttClient && mqttClient.connected) {
+      setEspConnected(true);
+      setCheckStatus('connected');
+      return;
+    }
+
     try {
       const response = await fetch('/api/esp32/status');
-      setEspConnected(response.ok);
+      if (response.ok) {
+        setEspConnected(true);
+        setCheckStatus('connected');
+      } else {
+        setEspConnected(false);
+        setCheckStatus('failed');
+      }
     } catch {
       setEspConnected(false);
+      setCheckStatus('failed');
     }
   };
 
   const handleWaterClick = async () => {
     setLoading(true);
+    // Calculate duration based on percentage: 100% = 10 seconds
+    const duration = waterPercentage * 100;
+    
+    // if MQTT is available publish command instead of HTTP
+    const mqttClient = mqttClientRef.current;
+    if (mqttClient && mqttClient.connected) {
+      mqttClient.publish(`${topicBase}/pump`, JSON.stringify({ action: 'on', duration, percentage: waterPercentage }));
+      setPumpActive(true);
+      setTimeout(() => setPumpActive(false), duration);
+      setLoading(false);
+      return;
+    }
+
     try {
-      // Send command to ESP32 to turn on pump
+      // Send command to ESP32 to turn on pump with specified percentage (HTTP fallback)
       const response = await fetch('/api/esp32/pump', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'on', duration: 5000 }), // 5 seconds
+        body: JSON.stringify({ action: 'on', duration, percentage: waterPercentage }),
       });
 
       if (response.ok) {
         setPumpActive(true);
-        // Auto turn off after 5 seconds
-        setTimeout(() => setPumpActive(false), 5000);
+        // Auto turn off after duration
+        setTimeout(() => setPumpActive(false), duration);
       }
     } catch (error) {
       console.error('Failed to control pump:', error);
@@ -88,6 +174,7 @@ export default function GravityMeter() {
             ></div>
             <span className="text-sm text-gray-700">
               ESP32: {espConnected ? 'Connected' : 'Disconnected'}
+              {mqttBroker && mqttClientRef.current?.connected ? ' (MQTT)' : ''}
             </span>
           </div>
         </div>
@@ -158,20 +245,63 @@ export default function GravityMeter() {
         </div>
 
         {/* Controls */}
-        <div className="flex gap-4">
-          <button
-            onClick={handleWaterClick}
-            disabled={loading || pumpActive}
-            className="flex-1 bg-blue-500 hover:bg-blue-600 disabled:bg-gray-400 text-white font-bold py-4 px-6 rounded-lg transition-all duration-300 shadow-lg hover:shadow-xl disabled:shadow-none text-lg"
-          >
-            {loading ? '⏳ Activating...' : pumpActive ? '💧 Pump Active' : '💧 Water'}
-          </button>
-          <button
-            onClick={checkEspConnection}
-            className="flex-1 bg-gray-500 hover:bg-gray-600 text-white font-bold py-4 px-6 rounded-lg transition-all duration-300 shadow-lg hover:shadow-xl"
-          >
-            🔄 Check ESP32
-          </button>
+        <div className="flex flex-col gap-4">
+          {/* Water percentage input */}
+          <div className="bg-gradient-to-r from-blue-50 to-cyan-50 p-6 rounded-lg border-2 border-blue-200 shadow-sm">
+            <div className="flex items-center justify-between mb-3">
+              <label htmlFor="waterPercentage" className="text-lg font-semibold text-gray-800">
+                💧 Water Amount
+              </label>
+              <span className="text-3xl font-bold text-blue-600">{waterPercentage}%</span>
+            </div>
+            <div className="flex items-center gap-4">
+              <input
+                id="waterPercentage"
+                type="range"
+                min="1"
+                max="100"
+                value={waterPercentage}
+                onChange={(e) => setWaterPercentage(parseInt(e.target.value))}
+                disabled={pumpActive}
+                className="flex-1 h-3 bg-gray-300 rounded-lg appearance-none cursor-pointer accent-blue-500 disabled:opacity-50"
+              />
+            </div>
+            <div className="mt-3 text-sm text-gray-600">
+              <p>Duration: <span className="font-semibold text-gray-800">{(waterPercentage * 100) / 1000}s</span></p>
+            </div>
+          </div>
+
+          {/* Buttons */}
+          <div className="flex gap-4">
+            <button
+              onClick={handleWaterClick}
+              disabled={loading || pumpActive}
+              className="flex-1 bg-blue-500 hover:bg-blue-600 disabled:bg-gray-400 text-white font-bold py-4 px-6 rounded-lg transition-all duration-300 shadow-lg hover:shadow-xl disabled:shadow-none text-lg"
+            >
+              {loading ? '⏳ Activating...' : pumpActive ? '💧 Pump Active' : '💧 Water'}
+            </button>
+            <button
+              onClick={checkEspConnection}
+              disabled={checkStatus === 'checking'}
+              className={`flex-1 font-bold py-4 px-6 rounded-lg transition-all duration-300 shadow-lg hover:shadow-xl text-white ${
+                checkStatus === 'checking'
+                  ? 'bg-yellow-500 disabled:opacity-75'
+                  : checkStatus === 'connected'
+                  ? 'bg-green-500 hover:bg-green-600'
+                  : checkStatus === 'failed'
+                  ? 'bg-red-500 hover:bg-red-600'
+                  : 'bg-gray-500 hover:bg-gray-600'
+              }`}
+            >
+              {checkStatus === 'checking'
+                ? '⏳ Checking...'
+                : checkStatus === 'connected'
+                ? '✓ Connected'
+                : checkStatus === 'failed'
+                ? '✗ Connection Failed'
+                : '🔄 Check ESP32'}
+            </button>
+          </div>
         </div>
 
         {/* Info section */}

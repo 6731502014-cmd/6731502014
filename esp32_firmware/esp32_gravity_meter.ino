@@ -21,22 +21,43 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <ArduinoJson.h>
+#include <PubSubClient.h> // MQTT library
 
 // WiFi credentials
-const char* ssid = "YOUR_SSID";
-const char* password = "YOUR_PASSWORD";
+const char* ssid = "_fxme.";
+const char* password = "87654321";
+
+// MQTT broker settings (optional, leave blank to skip MQTT)
+const char* mqttServer = "YOUR_MQTT_BROKER"; // e.g. "192.168.1.50" or "broker.hivemq.com"
+const int mqttPort = 1883;
+const char* mqttUser = "";     // set if required
+const char* mqttPassword = ""; // set if required
+const char* topicBase = "gravity-meter"; // base topic used for publish/subscribe
 
 // Pin definitions
 const int PUMP_PIN = 2;  // GPIO 2 - controls relay/pump
+const int STATUS_LED_PIN = 4;  // GPIO 4 - blue LED for status indication
 const int MOISTURE_PIN = 34; // GPIO 34 - reads analog soil moisture sensor
 
 // Create web server on port 80
 WebServer server(80);
 
+// MQTT client setup
+WiFiClient espClient;
+PubSubClient mqttClient(espClient);
+
 // Variables for pump control
 bool pumpActive = false;
 unsigned long pumpStartTime = 0;
 unsigned long pumpDuration = 0;
+
+// Variables for status LED
+unsigned long statusLedOnTime = 0;
+bool statusLedActive = false;
+
+// Variables for built-in LED (LED_BUILTIN)
+unsigned long builtInLedStartTime = 0;
+bool builtInLedActive = false;
 
 // Sensor reading
 int moistureLevel = 50; // 0-100
@@ -48,6 +69,8 @@ void setup() {
   // Initialize pins
   pinMode(PUMP_PIN, OUTPUT);
   digitalWrite(PUMP_PIN, LOW); // Start with pump OFF
+  pinMode(STATUS_LED_PIN, OUTPUT);
+  digitalWrite(STATUS_LED_PIN, LOW); // Start with status LED OFF
   pinMode(MOISTURE_PIN, INPUT);
   
   Serial.println("\n\nStarting ESP32 Gravity Meter Control");
@@ -65,17 +88,50 @@ void setup() {
   Serial.println("HTTP server started");
   Serial.print("IP address: ");
   Serial.println(WiFi.localIP());
+
+  // MQTT initialization (if broker configured)
+  if (strlen(mqttServer) > 0) {
+    mqttClient.setServer(mqttServer, mqttPort);
+    mqttClient.setCallback(mqttCallback);
+    connectMqtt();
+  }
 }
 
 void loop() {
   // Handle client requests
   server.handleClient();
   
+  // MQTT loop and reconnection
+  if (mqttClient.connected()) {
+    mqttClient.loop();
+  } else {
+    connectMqtt();
+  }
+  
+  // Turn off status LED after 500ms
+  if (statusLedActive && (millis() - statusLedOnTime > 500)) {
+    digitalWrite(STATUS_LED_PIN, LOW);
+    statusLedActive = false;
+  }
+
+  // Turn off built-in LED after 5 seconds
+  if (builtInLedActive && (millis() - builtInLedStartTime > 5000)) {
+    digitalWrite(LED_BUILTIN, LOW);
+    builtInLedActive = false;
+  }
+  
   // Update moisture reading
   updateMoistureReading();
   
   // Control pump timing
   managePumpTimeout();
+  
+  // publish moisture periodically over MQTT
+  static unsigned long lastPublish = 0;
+  if (mqttClient.connected() && millis() - lastPublish > 5000) {
+    publishMoisture();
+    lastPublish = millis();
+  }
   
   delay(10);
 }
@@ -163,17 +219,29 @@ void handleRoot() {
 }
 
 void handleStatus() {
+  // Turn on blue status LED for 500ms to indicate connection check
+  digitalWrite(STATUS_LED_PIN, HIGH);
+  statusLedActive = true;
+  statusLedOnTime = millis();
+
+  // Turn on built-in LED for 5 seconds as additional indicator
+  digitalWrite(LED_BUILTIN, HIGH);
+  builtInLedActive = true;
+  builtInLedStartTime = millis();
+  
   DynamicJsonDocument doc(200);
   doc["status"] = "online";
+  doc["connected"] = true;
   doc["pump"] = pumpActive;
   doc["moisture"] = moistureLevel;
   doc["uptime"] = millis() / 1000;
+  doc["led_status"] = "connection_confirmed";
   
   String response;
   serializeJson(doc, response);
   server.send(200, "application/json", response);
   
-  Serial.println("[GET /status] Pump: " + String(pumpActive ? "ON" : "OFF") + " Moisture: " + String(moistureLevel) + "%");
+  Serial.println("[GET /status] Connection check from dashboard - LEDs ON. Pump: " + String(pumpActive ? "ON" : "OFF") + " Moisture: " + String(moistureLevel) + "%");
 }
 
 void handleMoisture() {
@@ -258,4 +326,64 @@ void managePumpTimeout() {
     pumpActive = false;
     Serial.println("[AUTO-OFF] Pump stopped after timeout");
   }
+}
+
+// ===== MQTT helper functions =====
+
+void connectMqtt() {
+  if (strlen(mqttServer) == 0) return;
+  Serial.print("Connecting to MQTT broker ");
+  Serial.print(mqttServer);
+  Serial.print(":");
+  Serial.println(mqttPort);
+
+  while (!mqttClient.connected()) {
+    if (mqttClient.connect("ESP32GravityMeter", mqttUser, mqttPassword)) {
+      Serial.println("MQTT connected");
+      mqttClient.subscribe(String(topicBase) + "/pump");
+    } else {
+      Serial.print("failed, rc=");
+      Serial.print(mqttClient.state());
+      Serial.println(" try again in 5 seconds");
+      delay(5000);
+    }
+  }
+}
+
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  String t = String(topic);
+  String msg;
+  for (unsigned int i = 0; i < length; i++) {
+    msg += (char)payload[i];
+  }
+  Serial.print("MQTT message arrived [");
+  Serial.print(t);
+  Serial.print("] ");
+  Serial.println(msg);
+
+  if (t == String(topicBase) + "/pump") {
+    // expect JSON {"action":"on"} or {"action":"off"}
+    DynamicJsonDocument doc(100);
+    if (deserializeJson(doc, msg) == DeserializationError::Ok) {
+      String action = doc["action"] | "";
+      if (action == "on") {
+        digitalWrite(PUMP_PIN, HIGH);
+        pumpActive = true;
+        pumpStartTime = millis();
+        pumpDuration = doc["duration"] | pumpDuration;
+      } else if (action == "off") {
+        digitalWrite(PUMP_PIN, LOW);
+        pumpActive = false;
+      }
+    }
+  }
+}
+
+void publishMoisture() {
+  if (!mqttClient.connected()) return;
+  DynamicJsonDocument doc(100);
+  doc["moisture"] = moistureLevel;
+  String payload;
+  serializeJson(doc, payload);
+  mqttClient.publish(String(topicBase) + "/moisture", payload.c_str());
 }

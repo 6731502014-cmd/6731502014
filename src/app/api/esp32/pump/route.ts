@@ -3,6 +3,20 @@ import { NextRequest, NextResponse } from 'next/server';
 // Replace with your actual ESP32 IP address
 const ESP32_IP = process.env.ESP32_IP || '192.168.1.100';
 const ESP32_PORT = process.env.ESP32_PORT || '80';
+// optional MQTT broker configuration (used if present to forward commands)
+const MQTT_BROKER = process.env.MQTT_BROKER;
+const TOPIC_BASE = process.env.MQTT_TOPIC_BASE || 'gravity-meter';
+
+// lazily-created mqtt client
+let mqttClient: import('mqtt').MqttClient | null = null;
+function getMqttClient() {
+  if (mqttClient && mqttClient.connected) return mqttClient;
+  if (MQTT_BROKER) {
+    mqttClient = require('mqtt').connect(MQTT_BROKER);
+    mqttClient.on('error', (e: any) => console.error('mqtt error', e));
+  }
+  return mqttClient;
+}
 
 export async function POST(request: NextRequest) {
   try {
@@ -14,6 +28,16 @@ export async function POST(request: NextRequest) {
         { error: 'Invalid action. Must be "on" or "off"' },
         { status: 400 }
       );
+    }
+
+    if (MQTT_BROKER) {
+      // publish the command to MQTT instead of calling device directly
+      const client = getMqttClient();
+      if (client) {
+        client.publish(`${TOPIC_BASE}/pump`, JSON.stringify({ action, duration: duration || 5000 }));
+        return NextResponse.json({ status: 'success', message: 'Pump command published to MQTT' }, { status: 200 });
+      }
+      // fall through to HTTP if mqtt fails
     }
 
     // Send command to ESP32
