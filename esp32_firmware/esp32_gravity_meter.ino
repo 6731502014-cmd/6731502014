@@ -28,7 +28,7 @@ const char* ssid = "_fxme.";
 const char* password = "87654321";
 
 // MQTT broker settings (optional, leave blank to skip MQTT)
-const char* mqttServer = "YOUR_MQTT_BROKER"; // e.g. "192.168.1.50" or "broker.hivemq.com"
+const char* mqttServer = "broker.hivemq.com"; // Public MQTT broker for testing
 const int mqttPort = 1883;
 const char* mqttUser = "";     // set if required
 const char* mqttPassword = ""; // set if required
@@ -279,6 +279,7 @@ void handlePump() {
     pumpDuration = duration;
     
     Serial.println("[POST /pump] PUMP ON for " + String(duration) + "ms");
+    Serial.println("WATER BUTTON PRESSED"); // <-- Added line for Serial Monitor feedback
     
     DynamicJsonDocument response(100);
     response["status"] = "success";
